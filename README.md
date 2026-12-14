@@ -112,7 +112,9 @@ The frontend sends `POST` with `Content-Type: application/json`:
 ```
 
 Any other status code maps to a friendly error message in the UI (429 → rate-limit hint,
-5xx → server problem, 404 → "check API_URL", …).
+5xx → server problem, 404 → "check API_URL", …). When the error body contains a human-readable
+`{"detail": "…"}` string, the frontend shows that message directly — so the backend can explain
+the real cause (quota, configuration, upstream failure) instead of a bare status code.
 
 ## Chat storage & privacy
 
@@ -164,6 +166,7 @@ To deploy your own copy: fork the repo, import it in Vercel, set the backend URL
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | "rate-limited right now" toast | Backend quota (429) | Wait before retrying; raise your backend quota |
+| "The AI service had a problem" (502) | Backend couldn't get a reply from the AI provider (quota, key, or upstream error) | Check backend logs, `GEMINI_API_KEY`, and provider quota; backend should return the real status + `detail` |
 | "took too long to respond" | Slow backend (> `REQUEST_TIMEOUT_MS`) | Check backend health; raise the timeout in `config.js` |
 | "Chat endpoint not found" (404) | Wrong `API_URL` | Fix `config.js` (+ `connect-src` in `vercel.json`) |
 | "refused the request (unauthorized)" | Backend rejecting requests | Check backend auth/CORS config |

@@ -485,3 +485,41 @@ test("Export downloads the current conversation as Markdown", async () => {
   app.el("exportChat").click();
   assert.match(app.el("toast").textContent, /nothing to export/i);
 });
+
+test("the backend's own error detail is shown to the user", async () => {
+  const app = createApp({
+    fetch: () =>
+      Promise.resolve({
+        ok: false,
+        status: 502,
+        json: async () => ({ detail: "The AI returned an empty response. Quota exceeded." })
+      })
+  });
+  submit(app, "hello");
+  const errorBubble = await waitFor(
+    () => app.el("messages").querySelector(".bubble.error"),
+    "error bubble"
+  );
+  assert.match(errorBubble.textContent, /Quota exceeded/);
+  assert.ok(errorBubble.querySelector(".retry-btn"));
+});
+
+test("a non-JSON error body falls back to the status message", async () => {
+  const app = createApp({
+    fetch: () =>
+      Promise.resolve({
+        ok: false,
+        status: 500,
+        json: async () => {
+          throw new Error("not json");
+        }
+      })
+  });
+  submit(app, "hello");
+  const errorBubble = await waitFor(
+    () => app.el("messages").querySelector(".bubble.error"),
+    "error bubble"
+  );
+  assert.match(errorBubble.textContent, /HTTP 500/);
+  assert.ok(errorBubble.querySelector(".retry-btn"));
+});

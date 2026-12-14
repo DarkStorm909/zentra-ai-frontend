@@ -406,7 +406,14 @@
       });
 
       if (!response.ok) {
-        const info = Lib.describeHttpError(response.status);
+        // Surface the backend's own explanation when it sends one
+        // ({"detail": "..."}), instead of a blind status-code message.
+        let detail = null;
+        try {
+          const body = await response.json();
+          if (body && typeof body.detail === "string") detail = body.detail;
+        } catch (_) { /* non-JSON error body — fall back to status copy */ }
+        const info = Lib.describeHttpError(response.status, detail);
         throw Object.assign(new Error(info.message), info);
       }
 

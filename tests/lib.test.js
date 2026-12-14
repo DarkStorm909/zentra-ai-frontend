@@ -281,3 +281,22 @@ test("conversationToMarkdown exports a readable transcript", () => {
   assert.match(md, /\*\*You:\*\* Q1/);
   assert.match(md, /\*\*ZENTRA:\*\* A1/);
 });
+
+test("describeHttpError prefers the backend's detail message", () => {
+  assert.equal(Lib.describeHttpError(502, "Gemini quota exceeded").message, "Gemini quota exceeded");
+  assert.equal(Lib.describeHttpError(429, "  Slow down  ").message, "Slow down");
+  assert.equal(Lib.describeHttpError(503, "AI service is not configured yet.").kind, "unavailable");
+  // FastAPI validation errors use an array detail — fall back to generated copy.
+  assert.match(Lib.describeHttpError(422, ["field too long"]).message, /HTTP 422/);
+  // Empty or non-string detail is ignored.
+  assert.match(Lib.describeHttpError(502, "   ").message, /HTTP 502/);
+  // Long detail is capped.
+  const long = Lib.describeHttpError(502, "x".repeat(1000)).message;
+  assert.equal(long.length, 300);
+});
+
+test("502 fallback copy points at overload or quota", () => {
+  assert.match(Lib.describeHttpError(502).message, /overloaded or out of quota/);
+  assert.match(Lib.describeHttpError(500).message, /HTTP 500/);
+  assert.equal(Lib.describeHttpError(502).kind, "server");
+});
