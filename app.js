@@ -10,7 +10,9 @@
       REQUEST_TIMEOUT_MS: 30000,
       API_MAX_MESSAGES: 12,
       MAX_INPUT_CHARS: 4000,
-      MAX_CONVERSATIONS: 50
+      MAX_CONVERSATIONS: 50,
+      RATE_LIMIT_AUTO_RETRIES: 2,
+      RATE_LIMIT_RETRY_DELAY_MS: 15000
     },
     window.ZENTRA_CONFIG || {}
   );
@@ -386,53 +388,80 @@
     state.busy = true;
     setSendMode("stop");
     const typing = appendTyping();
-    const startedAt = performance.now();
-    state.stopReason = null;
-    state.controller = new AbortController();
-    const timer = setTimeout(() => {
-      state.stopReason = "timeout";
-      if (state.controller) state.controller.abort();
-    }, CFG.REQUEST_TIMEOUT_MS);
+    let attempt = 0;
 
     try {
-      const response = await fetch(CFG.API_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message,
-          history: Lib.toApiHistory(priorMessages, CFG.API_MAX_MESSAGES)
-        }),
-        signal: state.controller.signal
-      });
+      // One loop for the request plus transparent retries when the AI
+      // provider rate-limits us (HTTP 429 — free-tier limits are per-minute,
+      // so a short wait usually lands past the rolling window).
+      while (true) {
+        const startedAt = performance.now();
+        state.stopReason = null;
+        state.controller = new AbortController();
+        const timer = setTimeout(() => {
+          state.stopReason = "timeout";
+          if (state.controller) state.controller.abort();
+        }, CFG.REQUEST_TIMEOUT_MS);
 
-      if (!response.ok) {
-        // Surface the backend's own explanation when it sends one
-        // ({"detail": "..."}), instead of a blind status-code message.
-        let detail = null;
+        let response;
         try {
-          const body = await response.json();
-          if (body && typeof body.detail === "string") detail = body.detail;
-        } catch (_) { /* non-JSON error body — fall back to status copy */ }
-        const info = Lib.describeHttpError(response.status, detail);
-        throw Object.assign(new Error(info.message), info);
-      }
+          response = await fetch(CFG.API_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              message,
+              history: Lib.toApiHistory(priorMessages, CFG.API_MAX_MESSAGES)
+            }),
+            signal: state.controller.signal
+          });
 
-      const data = await response.json();
-      const reply =
-        typeof data.reply === "string" && data.reply.trim() ? data.reply : null;
-      if (!reply) {
-        throw Object.assign(new Error("The server returned no reply."), { kind: "empty" });
-      }
+          if (!response.ok) {
+            // Surface the backend's own explanation when it sends one
+            // ({"detail": "..."}), instead of a blind status-code message.
+            let detail = null;
+            try {
+              const body = await response.json();
+              if (body && typeof body.detail === "string") detail = body.detail;
+            } catch (_) { /* non-JSON error body — fall back to status copy */ }
+            const info = Lib.describeHttpError(response.status, detail);
+            throw Object.assign(new Error(info.message), info);
+          }
 
-      const speedMs = performance.now() - startedAt;
-      typing.remove();
-      const msg = { role: "assistant", content: reply, ts: Date.now() };
-      convo.messages.push(msg);
-      convo.updatedAt = Date.now();
-      save();
-      renderHistory();
-      const isLast = convo.messages.indexOf(msg) === convo.messages.length - 1;
-      appendDomMessage(msg, { index: convo.messages.length - 1, speedMs, canRegenerate: isLast });
+          const data = await response.json();
+          const reply =
+            typeof data.reply === "string" && data.reply.trim() ? data.reply : null;
+          if (!reply) {
+            throw Object.assign(new Error("The server returned no reply."), { kind: "empty" });
+          }
+
+          // Success — commit the reply and leave.
+          clearTimeout(timer);
+          const speedMs = performance.now() - startedAt;
+          typing.remove();
+          const msg = { role: "assistant", content: reply, ts: Date.now() };
+          convo.messages.push(msg);
+          convo.updatedAt = Date.now();
+          save();
+          renderHistory();
+          const isLast = convo.messages.indexOf(msg) === convo.messages.length - 1;
+          appendDomMessage(msg, { index: convo.messages.length - 1, speedMs, canRegenerate: isLast });
+          return;
+        } catch (error) {
+          clearTimeout(timer);
+          const rateLimited = Boolean(error && error.kind === "rate_limit");
+          const retriesLeft = attempt < (CFG.RATE_LIMIT_AUTO_RETRIES || 0);
+          if (rateLimited && retriesLeft && state.stopReason !== "user") {
+            attempt++;
+            showToast("Rate limited — retrying automatically…");
+            const proceed = await waitBeforeRetry(CFG.RATE_LIMIT_RETRY_DELAY_MS);
+            if (!proceed) {
+              throw Object.assign(new Error("stopped"), Lib.describeStopped());
+            }
+            continue; // back to the top of the loop for another attempt
+          }
+          throw error;
+        }
+      }
     } catch (error) {
       typing.remove();
       let info;
@@ -448,13 +477,25 @@
       appendErrorBubble(info);
       console.error("ZENTRA API error:", error);
     } finally {
-      clearTimeout(timer);
       state.busy = false;
       state.controller = null;
       state.stopReason = null;
       setSendMode("send");
       input.focus({ preventScroll: true });
     }
+  }
+
+  // Sleep between rate-limit retries; resolves false if the user pressed Stop.
+  function waitBeforeRetry(ms) {
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const iv = setInterval(() => {
+        if (state.stopReason === "user" || Date.now() - started >= ms) {
+          clearInterval(iv);
+          resolve(state.stopReason !== "user");
+        }
+      }, 100);
+    });
   }
 
   async function handleUserSubmit(text) {

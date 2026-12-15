@@ -17,5 +17,11 @@ window.ZENTRA_CONFIG = {
   MAX_INPUT_CHARS: 4000,
 
   // Maximum number of conversations kept in browser storage.
-  MAX_CONVERSATIONS: 50
+  MAX_CONVERSATIONS: 50,
+
+  // Automatic retries when the AI provider rate-limits the request (HTTP 429).
+  // Free-tier Gemini limits are per-minute, so a short wait usually lands
+  // past the rolling window — the user just sees the typing indicator.
+  RATE_LIMIT_AUTO_RETRIES: 2,
+  RATE_LIMIT_RETRY_DELAY_MS: 15000
 };

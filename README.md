@@ -27,6 +27,8 @@ browser and talks to a single chat endpoint.
   timeouts, and bad endpoints — no more "check your connection" for every failure
 - A failed user turn is kept in the conversation, so the next request still has the context of
   what you said (nothing silently disappears)
+- **Automatic retry on rate limits** — free-tier AI quotas are per-minute; a 429 is retried
+  automatically (typing indicator stays up, Stop still works) instead of surfacing an error
 - Conversations persist in `localStorage`, with automatic migration from the pre-2.0 single-chat
   format, payload validation, and storage-quota error handling
 
@@ -83,6 +85,8 @@ All runtime settings live in [`config.js`](config.js):
 | `API_MAX_MESSAGES` | `12` | Most recent messages sent as context per request |
 | `MAX_INPUT_CHARS` | `4000` | Composer input limit (also enforced by `maxlength`) |
 | `MAX_CONVERSATIONS` | `50` | Conversations kept in browser storage |
+| `RATE_LIMIT_AUTO_RETRIES` | `2` | Automatic retries after HTTP 429 before showing an error |
+| `RATE_LIMIT_RETRY_DELAY_MS` | `15000` | Pause between rate-limit retries (per-minute quotas usually roll over by then) |
 
 > ⚠️ **If you change `API_URL`**, also update the `connect-src` entry of the
 > `Content-Security-Policy` header in [`vercel.json`](vercel.json) — the browser will otherwise
