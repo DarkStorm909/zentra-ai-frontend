@@ -185,6 +185,7 @@ test("hostile HTML in a reply never becomes real DOM (XSS)", async () => {
 test("HTTP 429 shows a rate-limit message, keeps the user turn, and Retry resends it", async () => {
   let mode = "fail";
   const app = createApp({
+    config: { RATE_LIMIT_AUTO_RETRIES: 0 }, // test the manual-retry path
     fetch: () => {
       if (mode === "fail") {
         return Promise.resolve({ ok: false, status: 429, json: async () => ({}) });
@@ -484,4 +485,96 @@ test("Export downloads the current conversation as Markdown", async () => {
   app.el("newChat").click();
   app.el("exportChat").click();
   assert.match(app.el("toast").textContent, /nothing to export/i);
+});
+
+test("the backend's own error detail is shown to the user", async () => {
+  const app = createApp({
+    fetch: () =>
+      Promise.resolve({
+        ok: false,
+        status: 502,
+        json: async () => ({ detail: "The AI returned an empty response. Quota exceeded." })
+      })
+  });
+  submit(app, "hello");
+  const errorBubble = await waitFor(
+    () => app.el("messages").querySelector(".bubble.error"),
+    "error bubble"
+  );
+  assert.match(errorBubble.textContent, /Quota exceeded/);
+  assert.ok(errorBubble.querySelector(".retry-btn"));
+});
+
+test("a non-JSON error body falls back to the status message", async () => {
+  const app = createApp({
+    fetch: () =>
+      Promise.resolve({
+        ok: false,
+        status: 500,
+        json: async () => {
+          throw new Error("not json");
+        }
+      })
+  });
+  submit(app, "hello");
+  const errorBubble = await waitFor(
+    () => app.el("messages").querySelector(".bubble.error"),
+    "error bubble"
+  );
+  assert.match(errorBubble.textContent, /HTTP 500/);
+  assert.ok(errorBubble.querySelector(".retry-btn"));
+});
+
+test("a rate-limited request auto-retries and succeeds without user action", async () => {
+  let calls = 0;
+  const app = createApp({
+    config: { RATE_LIMIT_AUTO_RETRIES: 2, RATE_LIMIT_RETRY_DELAY_MS: 60 },
+    fetch: () => {
+      calls++;
+      if (calls === 1) {
+        return Promise.resolve({
+          ok: false,
+          status: 429,
+          json: async () => ({ detail: "AI rate limit reached" })
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ reply: "Second try" }) });
+    }
+  });
+
+  submit(app, "quota blip");
+  await waitForTurn(app, 2);
+
+  assert.equal(calls, 2); // initial attempt + one automatic retry
+  const rows = app.qsa(".message");
+  assert.equal(rows.length, 2); // user + reply, no error bubble
+  assert.equal(app.el("messages").querySelector(".bubble.error"), null);
+  assert.match(rows[1].textContent, /Second try/);
+});
+
+test("auto-retry gives up after the configured attempts and shows the error", async () => {
+  let calls = 0;
+  const app = createApp({
+    config: { RATE_LIMIT_AUTO_RETRIES: 1, RATE_LIMIT_RETRY_DELAY_MS: 60 },
+    fetch: () => {
+      calls++;
+      return Promise.resolve({
+        ok: false,
+        status: 429,
+        json: async () => ({ detail: "AI rate limit reached (persistent)" })
+      });
+    }
+  });
+
+  submit(app, "hard quota");
+  const errorBubble = await waitFor(
+    () => app.el("messages").querySelector(".bubble.error"),
+    "error bubble after retries"
+  );
+
+  assert.equal(calls, 2); // initial + 1 auto-retry, then give up
+  assert.match(errorBubble.textContent, /rate limit/i);
+  assert.match(errorBubble.textContent, /persistent/);
+  assert.ok(errorBubble.querySelector(".retry-btn"));
+  assert.equal(app.el("sendButton").classList.contains("stop"), false);
 });

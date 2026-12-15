@@ -263,34 +263,55 @@
 
   // ---------- error messages ----------
 
-  function describeHttpError(status) {
+  // The backend may return a human-readable `detail` string alongside an error
+  // status — prefer it over our generic copy so users see the real cause
+  // (quota, configuration, upstream failure, …). FastAPI validation errors use
+  // an array `detail`, which we ignore in favor of the generated message.
+  function describeHttpError(status, detail) {
+    const provided =
+      typeof detail === "string" && detail.trim() ? detail.trim().slice(0, 300) : null;
+
     if (status === 429) {
       return {
         kind: "rate_limit",
-        message: "The AI service is rate-limited right now. Wait a moment before trying again."
+        message:
+          provided ||
+          "The AI service is rate-limited right now. Wait a moment before trying again."
       };
     }
     if (status === 401 || status === 403) {
       return {
         kind: "auth",
-        message: "The server refused the request (unauthorized). Check the backend configuration."
+        message:
+          provided ||
+          "The server refused the request (unauthorized). Check the backend configuration."
       };
     }
     if (status === 404) {
       return {
         kind: "endpoint",
-        message: "Chat endpoint not found. Check API_URL in config.js."
+        message: provided || "Chat endpoint not found. Check API_URL in config.js."
+      };
+    }
+    if (status === 503) {
+      return {
+        kind: "unavailable",
+        message: provided || "The AI service is temporarily unavailable. Please try again later."
       };
     }
     if (status >= 500) {
       return {
         kind: "server",
-        message: "The AI server had a problem (HTTP " + status + "). Please try again shortly."
+        message:
+          provided ||
+          "The AI service had a problem (HTTP " +
+            status +
+            "). It may be overloaded or out of quota — try again in a moment."
       };
     }
     return {
       kind: "request",
-      message: "The request was rejected (HTTP " + status + "). Please try again."
+      message: provided || "The request was rejected (HTTP " + status + "). Please try again."
     };
   }
 
