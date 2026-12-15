@@ -1,0 +1,358 @@
+From 9bd6d2488e75bf529a99eee11f12acfd7c63fac6 Mon Sep 17 00:00:00 2001
+From: DarkStorm909 <340576353+DarkStorm909@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 15:15:31 +0000
+Subject: [PATCH] Surface real AI error statuses instead of masking everything
+ as 502
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Map google.genai APIError to honest responses: 429 (quota, with upstream
+  hint), 400 (with Google's reason), 401/403 -> 503 key problem,
+  404 -> 503 bad GEMINI_MODEL, 5xx -> 502 provider issue
+- Remove deprecated temperature=0.7 (sampling params are deprecated on
+  Gemini 3.6+ and can fail requests)
+- Log upstream errors server-side for debugging (visible in Vercel logs)
+- Add tests/test_api.py — 17 dependency-free tests (python tests/test_api.py)
+- Add .gitignore; README: how to run tests
+
+Pairs with zentra-ai-frontend change that displays the backend's detail
+message directly in the chat.
+---
+ .gitignore        |   3 +
+ README.md         |   7 ++
+ api.py            |  56 ++++++++++++-
+ tests/test_api.py | 198 ++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 261 insertions(+), 3 deletions(-)
+ create mode 100644 .gitignore
+ create mode 100644 tests/test_api.py
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..00f2d38
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,3 @@
++__pycache__/
++*.pyc
++.venv/
+diff --git a/README.md b/README.md
+index 4e18002..0a2f577 100644
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,9 @@
+ # zentra-ai-backend
+ Zentra Ai in Development 
++
++## Tests
++
++```bash
++pip install -r requirements.txt httpx
++python tests/test_api.py
++```
+diff --git a/api.py b/api.py
+index 7447e3f..553b602 100644
+--- a/api.py
++++ b/api.py
+@@ -1,10 +1,11 @@
+-
++import logging
+ import os
+ 
+ from fastapi import FastAPI, HTTPException
+ from fastapi.middleware.cors import CORSMiddleware
+ from pydantic import BaseModel, Field
+ from google import genai
++from google.genai import errors as genai_errors
+ from google.genai import types
+ 
+ app = FastAPI(title="ZENTRA AI API", version="1.0")
+@@ -39,6 +40,47 @@ class ChatRequest(BaseModel):
+     message: str = Field(min_length=1, max_length=8000)
+     history: list[ChatMessage] = Field(default_factory=list, max_length=12)
+ 
++def _clean_upstream(message) -> str:
++    """Collapse an upstream error message to one short, safe line."""
++    return " ".join(str(message or "").split())[:200]
++
++def upstream_error_http_exception(code, upstream: str) -> HTTPException:
++    """Map a Gemini API error to an honest HTTP response.
++
++    The frontend shows `detail` directly to the user, so keep these messages
++    human-readable and never include credentials.
++    """
++    if code == 429:
++        suffix = f" ({upstream})" if upstream else ""
++        return HTTPException(
++            status_code=429,
++            detail="AI rate limit reached — wait a moment before trying again." + suffix,
++        )
++    if code == 400:
++        return HTTPException(
++            status_code=400,
++            detail=f"The AI rejected the request: {upstream or 'bad request'}",
++        )
++    if code in (401, 403):
++        return HTTPException(
++            status_code=503,
++            detail="The AI API key was rejected. Check GEMINI_API_KEY.",
++        )
++    if code == 404:
++        return HTTPException(
++            status_code=503,
++            detail=f"AI model '{MODEL_NAME}' was not found. Check GEMINI_MODEL.",
++        )
++    if code is not None and code >= 500:
++        return HTTPException(
++            status_code=502,
++            detail="The AI provider is having server problems. Please try again shortly.",
++        )
++    return HTTPException(
++        status_code=502,
++        detail="ZENTRA could not get an AI response. Please try again.",
++    )
++
+ @app.get("/")
+ def home():
+     return {
+@@ -99,12 +141,13 @@ def chat(request: ChatRequest):
+     try:
+         client = genai.Client(api_key=api_key)
+ 
++        # NOTE: no `temperature`/`top_p`/`top_k` — sampling parameters are
++        # deprecated on Gemini 3.6+ models and can cause request failures.
+         response = client.models.generate_content(
+             model=MODEL_NAME,
+             contents=contents,
+             config=types.GenerateContentConfig(
+                 system_instruction=SYSTEM_INSTRUCTION,
+-                temperature=0.7,
+                 max_output_tokens=1024,
+             ),
+         )
+@@ -121,10 +164,17 @@ def chat(request: ChatRequest):
+ 
+     except HTTPException:
+         raise
++    except genai_errors.APIError as exc:
++        # Pass the real cause through (429 quota, 400 bad request, 403 bad
++        # key, …) instead of masking everything as a generic 502.
++        code = getattr(exc, "code", None)
++        upstream = _clean_upstream(getattr(exc, "message", None) or exc)
++        logging.error("ZENTRA upstream AI error: code=%s message=%s", code, upstream)
++        raise upstream_error_http_exception(code, upstream) from exc
+     except Exception:
+         # Avoid exposing API keys or internal error details.
++        logging.exception("ZENTRA unexpected AI call failure")
+         raise HTTPException(
+             status_code=502,
+             detail="ZENTRA could not get an AI response. Please try again."
+         )
+-
+diff --git a/tests/test_api.py b/tests/test_api.py
+new file mode 100644
+index 0000000..3d8fcc9
+--- /dev/null
++++ b/tests/test_api.py
+@@ -0,0 +1,198 @@
++"""Lightweight API tests — run with: python tests/test_api.py (no pytest needed)."""
++import os
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++# Deterministic key-less behavior at import time.
++os.environ.pop("GEMINI_API_KEY", None)
++
++import api  # noqa: E402
++from fastapi.testclient import TestClient  # noqa: E402
++from google.genai import errors as genai_errors  # noqa: E402
++
++client = TestClient(api.app)
++
++
++def test_health():
++    assert client.get("/health").json() == {"status": "ok"}
++
++
++def test_home():
++    r = client.get("/")
++    assert r.status_code == 200
++    assert r.json()["status"] == "online"
++
++
++def test_missing_key_returns_503():
++    r = client.post("/chat", json={"message": "hi", "history": []})
++    assert r.status_code == 503
++    assert "not configured" in r.json()["detail"]
++
++
++def test_validation_rejects_empty_message():
++    r = client.post("/chat", json={"message": ""})
++    assert r.status_code == 422
++
++
++def test_history_capped_at_12():
++    r = client.post(
++        "/chat",
++        json={"message": "hi", "history": [{"role": "user", "content": "x"}] * 13},
++    )
++    assert r.status_code == 422
++
++
++def test_apierror_attributes_are_readable():
++    exc = genai_errors.APIError(429, {"error": {"message": "Quota exceeded"}})
++    assert exc.code == 429
++    assert exc.message == "Quota exceeded"
++
++
++def test_upstream_429_maps_to_429_with_quota_hint():
++    mapped = api.upstream_error_http_exception(429, "Quota exceeded for GenerateContent")
++    assert mapped.status_code == 429
++    assert "rate limit" in mapped.detail
++    assert "Quota exceeded" in mapped.detail
++
++
++def test_upstream_400_maps_to_400_with_reason():
++    mapped = api.upstream_error_http_exception(400, "temperature is not supported")
++    assert mapped.status_code == 400
++    assert "temperature" in mapped.detail
++
++
++def test_upstream_401_and_403_map_to_503():
++    for code in (401, 403):
++        mapped = api.upstream_error_http_exception(code, "key not valid")
++        assert mapped.status_code == 503
++        assert "GEMINI_API_KEY" in mapped.detail
++
++
++def test_upstream_404_maps_to_503_model_hint():
++    mapped = api.upstream_error_http_exception(404, "model not found")
++    assert mapped.status_code == 503
++    assert "GEMINI_MODEL" in mapped.detail
++
++
++def test_upstream_500_maps_to_502():
++    assert api.upstream_error_http_exception(500, "boom").status_code == 502
++    assert api.upstream_error_http_exception(None, "").status_code == 502
++
++
++def test_upstream_messages_are_single_line_and_capped():
++    dirty = "line one\nline two " + "x" * 500
++    clean = api._clean_upstream(dirty)
++    assert "\n" not in clean
++    assert len(clean) <= 200
++
++
++def test_chat_does_not_send_deprecated_sampling_params():
++    import inspect
++
++    # Check for actual parameter passing (comments explaining the removal are fine).
++    source = inspect.getsource(api.chat)
++    assert "temperature=" not in source
++    assert "top_p=" not in source
++    assert "top_k=" not in source
++
++
++class _FakeModels:
++    def __init__(self, reply="stubbed reply"):
++        self._reply = reply
++
++    def generate_content(self, model, contents, config=None):
++        class _R:
++            text = self._reply
++
++        return _R()
++
++
++class _FakeClient:
++    reply = "stubbed reply"
++
++    def __init__(self, api_key=None):
++        self.models = _FakeModels(type(self).reply)
++
++
++def _with_fake_client(fake_cls, fn):
++    original = api.genai.Client
++    os.environ["GEMINI_API_KEY"] = "test-key"
++    api.genai.Client = fake_cls
++    try:
++        return fn()
++    finally:
++        api.genai.Client = original
++        os.environ.pop("GEMINI_API_KEY", None)
++
++
++def test_chat_success_with_stubbed_model():
++    def run():
++        r = client.post("/chat", json={"message": "hi", "history": []})
++        assert r.status_code == 200
++        assert r.json()["reply"] == "stubbed reply"
++
++    _with_fake_client(_FakeClient, run)
++
++
++def test_chat_empty_reply_maps_to_502():
++    class EmptyClient(_FakeClient):
++        reply = "   "
++
++    def run():
++        r = client.post("/chat", json={"message": "hi", "history": []})
++        assert r.status_code == 502
++        assert "empty response" in r.json()["detail"]
++
++    _with_fake_client(EmptyClient, run)
++
++
++def test_chat_end_to_end_429_passes_through():
++    class QuotaClient:
++        def __init__(self, api_key=None):
++            self.models = self
++
++        def generate_content(self, **kwargs):
++            raise genai_errors.APIError(
++                429, {"error": {"message": "Quota exceeded for GenerateContent"}}
++            )
++
++    def run():
++        r = client.post("/chat", json={"message": "hi", "history": []})
++        assert r.status_code == 429
++        assert "rate limit" in r.json()["detail"]
++        assert "Quota exceeded" in r.json()["detail"]
++
++    _with_fake_client(QuotaClient, run)
++
++
++def test_chat_end_to_end_403_passes_through():
++    class BadKeyClient:
++        def __init__(self, api_key=None):
++            self.models = self
++
++        def generate_content(self, **kwargs):
++            raise genai_errors.APIError(
++                403, {"error": {"message": "API key not valid"}}
++            )
++
++    def run():
++        r = client.post("/chat", json={"message": "hi", "history": []})
++        assert r.status_code == 503
++        assert "GEMINI_API_KEY" in r.json()["detail"]
++
++    _with_fake_client(BadKeyClient, run)
++
++
++if __name__ == "__main__":
++    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
++    failed = 0
++    for fn in tests:
++        try:
++            fn()
++            print(f"ok   {fn.__name__}")
++        except Exception as exc:  # noqa: BLE001
++            failed += 1
++            print(f"FAIL {fn.__name__}: {exc.__class__.__name__}: {exc}")
++    print(f"\n{len(tests) - failed}/{len(tests)} passed")
++    sys.exit(1 if failed else 0)
+-- 
+2.39.5
+
